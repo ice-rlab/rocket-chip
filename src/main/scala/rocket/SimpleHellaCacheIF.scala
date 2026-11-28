@@ -120,6 +120,8 @@ class SimpleHellaCacheIF(implicit p: Parameters) extends Module
   val s2_req_fire = RegNext(s1_req_fire)
   val s1_req_tag = RegNext(io.cache.req.bits.tag)
   val s2_req_tag = RegNext(s1_req_tag)
+  val s1_req_no_xcpt = RegNext(io.cache.req.bits.no_xcpt, false.B)
+  val s2_req_no_xcpt = RegNext(s1_req_no_xcpt, false.B)
 
   assert(!RegNext(io.cache.s2_nack) || !s2_req_fire || io.cache.s2_nack)
   assert(!io.cache.s2_nack || !io.cache.req.ready)
@@ -131,8 +133,18 @@ class SimpleHellaCacheIF(implicit p: Parameters) extends Module
 
   replayq.io.nack.valid := io.cache.s2_nack && s2_req_fire
   replayq.io.nack.bits := s2_req_tag
-  replayq.io.resp := io.cache.resp
-  io.requestor.resp := io.cache.resp
 
-  assert(!s2_req_fire || !io.cache.s2_xcpt.asUInt.orR, "SimpleHellaCacheIF exception")
+  // A no_xcpt request is speculative (for example, a prefetch). If translation
+  // or access checks reject it, complete it with a zero-data response so the
+  // requester can discard this prefetch and keep progressing.
+  val dropException = s2_req_fire && s2_req_no_xcpt && io.cache.s2_xcpt.asUInt.orR
+  val droppedResp = WireDefault(0.U.asTypeOf(new HellaCacheResp))
+  droppedResp.tag := s2_req_tag
+  val resp = Wire(Valid(new HellaCacheResp))
+  resp.valid := io.cache.resp.valid || dropException
+  resp.bits := Mux(dropException, droppedResp, io.cache.resp.bits)
+  replayq.io.resp := resp
+  io.requestor.resp := resp
+
+  assert(!s2_req_fire || s2_req_no_xcpt || !io.cache.s2_xcpt.asUInt.orR, "SimpleHellaCacheIF exception")
 }

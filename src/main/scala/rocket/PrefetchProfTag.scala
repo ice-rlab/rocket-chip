@@ -2,7 +2,8 @@
 
 package freechips.rocketchip.rocket
 
-import org.chipsalliance.cde.config.{Config, Field}
+import org.chipsalliance.cde.config.{Config, Field, Parameters}
+import freechips.rocketchip.tile.BuildRoCC
 
 /** Filter tag for the PrefetchProf events that come from a tile's prefetcher (prefetch issue, prefetch fills, the
   * prefetched-line lifetime events). Empty (the default) means untagged: the events are always recorded.
@@ -16,8 +17,19 @@ case object PrefetchProfTagKey extends Field[String]("")
 /** Sets the PrefetchProf filter tag of the prefetcher events, e.g. `new WithPrefetchProfTag("strided") ++ ...`. */
 class WithPrefetchProfTag(tag: String) extends Config((site, here, up) => { case PrefetchProfTagKey => tag })
 
-/** Tile ids whose L1D has an external prefetch port (see typeawareprefetcher.WithExternalPrefetchPort). Requests from
-  * that port carry the reserved requestor index dcacheArbPorts-1 in their low tag bits. PrefetchProf uses this to
-  * classify them as prefetches instead of core demand accesses. Empty (the default) leaves every count unchanged.
+/** Tile ids whose L1D has an external prefetch port (see typeawareprefetcher.WithExternalPrefetchPort). Empty (the
+  * default) leaves PrefetchProf counts unchanged.
   */
 case object ExternalPrefetchPortKey extends Field[Seq[Int]](Seq())
+
+/** RocketTile orders D-cache requestors as PTW, RoCCs, core, then optional extra ports. The TAPrefetcher is appended
+  * last to BuildRoCC and leaves its ordinary RoCC memory port idle when the external port is enabled, so the wrapper
+  * and PrefetchProf must use that RoCC slot rather than the final arbiter slot (which belongs to the core).
+  */
+object ExternalPrefetchPortRequestorIndex {
+  def apply(p: Parameters, hasPTWPort: Boolean): Int = {
+    val roccIndex = p(BuildRoCC).size - 1
+    require(roccIndex >= 0, "External prefetch port requires a TAPrefetcher RoCC")
+    (if (hasPTWPort) 1 else 0) + roccIndex
+  }
+}
