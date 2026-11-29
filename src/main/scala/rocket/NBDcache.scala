@@ -163,6 +163,7 @@ class MSHR(id: Int)(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCach
     val mem_finish = Decoupled(new TLBundleE(edge.bundle))
 
     val refill = Output(new L1RefillReq()) // Data is bypassed
+    val externalPrefetchRefillArrive = Output(Bool())
     val meta_read = Decoupled(new L1MetaReadReq)
     val meta_write = Decoupled(new L1MetaWriteReq)
     val replay = Decoupled(new ReplayInternal)
@@ -192,6 +193,13 @@ class MSHR(id: Int)(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCach
 
   val states_before_refill = Seq(s_wb_req, s_wb_resp, s_meta_clear)
   val (_, _, refill_done, refill_address_inc) = edge.addr_inc(io.mem_grant)
+  val isExternalPrefetch = if (p(ExternalPrefetchPortKey).contains(tileParams.tileId)) {
+    val sideRequestorIndex = ExternalPrefetchPortRequestorIndex(p, tileParams.core.useVM)
+    val requestorIndexBits = req.tag.getWidth - coreParams.dcacheReqTagBits
+    req.tag(requestorIndexBits - 1, 0) === sideRequestorIndex.U(requestorIndexBits.W)
+  } else false.B
+  io.externalPrefetchRefillArrive := state === s_refill_resp && io.mem_grant.valid && refill_done &&
+    edge.hasData(io.mem_grant.bits) && isExternalPrefetch
   val sec_rdy = idx_match &&
                   (state.isOneOf(states_before_refill) ||
                     (state.isOneOf(s_refill_req, s_refill_resp) &&
@@ -329,6 +337,7 @@ class MSHRFile(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCacheModu
     val mem_finish = Decoupled(new TLBundleE(edge.bundle))
 
     val refill = Output(new L1RefillReq())
+    val externalPrefetchRefillArrive = Output(Vec(cfg.nMSHRs, Bool()))
     val meta_read = Decoupled(new L1MetaReadReq)
     val meta_write = Decoupled(new L1MetaWriteReq)
     val replay = Decoupled(new Replay)
@@ -394,6 +403,7 @@ class MSHRFile(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCacheModu
 
     mshr.io.mem_grant.valid := io.mem_grant.valid && io.mem_grant.bits.source === i.U
     mshr.io.mem_grant.bits := io.mem_grant.bits
+    io.externalPrefetchRefillArrive(i) := mshr.io.externalPrefetchRefillArrive
     refillMux(i) := mshr.io.refill
 
     pri_rdy = pri_rdy || mshr.io.req_pri_rdy
@@ -926,6 +936,13 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
   val s2_replaced_way_en = UIntToOH(RegEnable(replacer.way, s1_clk_en))
   val s2_repl_meta = Mux1H(s2_replaced_way_en, wayMap((w: Int) => RegEnable(meta.io.resp(w), s1_clk_en && s1_replaced_way_en(w))).toSeq)
 
+  val pp_ext = if (p(ExternalPrefetchPortKey).contains(tileParams.tileId)) {
+    val sideRequestorIndex = ExternalPrefetchPortRequestorIndex(p, tileParams.core.useVM)
+    require(sideRequestorIndex < dcacheArbPorts,
+      s"external prefetch requestor index $sideRequestorIndex is outside the $dcacheArbPorts D-cache ports")
+    s2_req.tag(log2Ceil(dcacheArbPorts) - 1, 0) === sideRequestorIndex.U(log2Ceil(dcacheArbPorts).W)
+  } else false.B
+
   // miss handling
   mshrs.io.req.valid := s2_valid_masked && !s2_hit && !s2_peek && (isPrefetch(s2_req.cmd) || isRead(s2_req.cmd) || isWrite(s2_req.cmd))
   mshrs.io.req.bits.viewAsSupertype(new Replay) := s2_req.viewAsSupertype(new HellaCacheReq)
@@ -939,13 +956,10 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
   //  - l1d_demand:  a core load/store/AMO reaching s2 (not a prefetch)
   //  - l1d_pf_fill: a prefetch that allocates a new MSHR for a line not present in the cache, i.e. a block brought in
   //  - l1d_evict:   a valid line chosen as the victim when a new MSHR is allocated (clean or dirty), with its address
-  val pp_new_miss     = mshrs.io.req.fire && !mshrs.io.secondary_miss && !s2_tag_match
-  // Uncached (e.g., MMIO) accesses also pass through here; they are not cache accesses, so they are excluded.
+  // Uncached accesses can pass through the MSHR interface but do not create cache-line lifetime entries.
   val pp_cacheable    = s2_cacheable
-  // Requests from an external prefetch port (a RoCC prefetcher behind typeawareprefetcher.ExternalPrefetchPortWrapper)
-  // are plain loads tagged with the reserved requestor index. They are prefetches for PrefetchProf, never demand.
-  val pp_ext          = if (p(ExternalPrefetchPortKey).contains(tileParams.tileId))
-    s2_req.tag(log2Ceil(dcacheArbPorts) - 1, 0) === (dcacheArbPorts - 1).U else false.B
+  val pp_new_miss     = mshrs.io.req.fire && !mshrs.io.secondary_miss && !s2_tag_match && pp_cacheable
+  // Requests from an external prefetch port are plain loads, but are prefetches for Prof and never demand.
   val pp_is_pf        = isPrefetch(s2_req.cmd) || pp_ext || s2_peek
   val pp_demand       = s2_valid_masked && (isRead(s2_req.cmd) || isWrite(s2_req.cmd)) && !pp_is_pf && pp_cacheable
   // A demand access accepted into the MSHR file: a miss (including a permission upgrade on a present line). Secondary
@@ -954,8 +968,13 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
   val pp_demand_miss  = mshrs.io.req.fire && !pp_is_pf && pp_cacheable
   val pp_demand_miss2 = pp_demand_miss && mshrs.io.secondary_miss
   val pp_pf_fill      = pp_new_miss && pp_is_pf
+  val pp_external_prefetch_mshr_alloc = pp_new_miss && pp_ext
   val pp_evict        = pp_new_miss && s2_repl_meta.coh.isValid()
   val pp_evict_addr   = Cat(s2_repl_meta.tag, s2_req.addr(untagBits-1, blockOffBits), 0.U(blockOffBits.W))
+  val pp_probe_invalidate = WireInit(prober.io.meta_write.fire && !prober.io.meta_write.bits.data.coh.isValid())
+  val pp_probe_invalidate_addr = WireInit(Cat(prober.io.meta_write.bits.tag, prober.io.meta_write.bits.idx, 0.U(blockOffBits.W)))
+  midas.targetutils.PrefetchProfTarget(pp_probe_invalidate, "l1d_invalidate", "L1D line invalidated by a coherence probe")
+  midas.targetutils.PrefetchProfTarget(pp_probe_invalidate_addr, "l1d_invalidate_addr", "Address of an L1D line invalidated by a coherence probe")
   midas.targetutils.PrefetchProfTarget(pp_demand, "l1d_demand", "L1D demand access (core load/store/AMO) in s2")
   val pp_req_addr     = WireInit(s2_req.addr)
   midas.targetutils.PrefetchProfTarget(pp_req_addr, "l1d_req_addr", "L1D s2 request address (demand and prefetch)")
@@ -970,8 +989,10 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
   midas.targetutils.PrefetchProfTarget(pp_set, "l1d_set", "L1D set index of the s2 request")
   midas.targetutils.PrefetchProfTarget(pp_fill_way, "l1d_fill_way", "L1D way chosen for a new miss (the victim's way)")
   midas.targetutils.PrefetchProfTarget(pp_demand_miss, "l1d_demand_miss", "L1D demand access that misses (accepted into an MSHR)")
-  midas.targetutils.PrefetchProfTarget(pp_demand_miss2, "l1d_demand_miss_secondary", "L1D demand miss merged into an in-flight MSHR")
+  midas.targetutils.PrefetchProfTarget(pp_demand_miss2, "l1d_demand_miss_secondary", "L1D demand access that merged into an in-flight MSHR")
   midas.targetutils.PrefetchProfTarget(pp_pf_fill, "l1d_pf_fill", "L1D prefetch miss that starts a line fill", p(PrefetchProfTagKey))
+  midas.targetutils.PrefetchProfTarget(pp_external_prefetch_mshr_alloc, "external_pf_mshr_alloc", "External prefetcher request that allocates a new MSHR", p(PrefetchProfTagKey))
+  midas.targetutils.PrefetchProfVecTarget(mshrs.io.externalPrefetchRefillArrive, "external_pf_refill_arrive", "External prefetcher MSHR received its final refill beat", p(PrefetchProfTagKey))
   midas.targetutils.PrefetchProfTarget(pp_evict, "l1d_evict", "L1D valid victim line chosen for replacement")
   midas.targetutils.PrefetchProfTarget(pp_evict_addr, "l1d_evict_addr", "L1D victim block address")
 
@@ -1080,6 +1101,8 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
   val s2_nack_miss = !s2_hit && !s2_peek && !mshrs.io.req.ready
   val s2_nack = s2_nack_hit || s2_nack_victim || s2_nack_miss
   s2_valid_masked := s2_valid && !s2_nack && !io.cpu.s2_kill
+  val pp_peek = s2_valid_masked && pp_ext && pp_cacheable && s2_peek
+  midas.targetutils.PrefetchProfTarget(pp_peek, "pf_peek", "Accepted external prefetcher request marked no_alloc", p(PrefetchProfTagKey))
 
   val s2_recycle_ecc = (s2_valid || s2_replay) && s2_hit && s2_data_correctable
   val s2_recycle_next = RegInit(false.B)

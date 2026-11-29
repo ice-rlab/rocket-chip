@@ -22,14 +22,14 @@ class WithPrefetchProfTag(tag: String) extends Config((site, here, up) => { case
   */
 case object ExternalPrefetchPortKey extends Field[Seq[Int]](Seq())
 
-/** RocketTile orders D-cache requestors as PTW, RoCCs, core, then optional extra ports. The TAPrefetcher is appended
-  * last to BuildRoCC and leaves its ordinary RoCC memory port idle when the external port is enabled, so the wrapper
-  * and PrefetchProf must use that RoCC slot rather than the final arbiter slot (which belongs to the core).
+/** RocketTile orders D-cache requestors as PTW, RoCCs, core, then optional extra ports. The external prefetcher is
+  * appended last to BuildRoCC and leaves its ordinary RoCC memory port idle when the external port is enabled, so the
+  * wrapper and PrefetchProf must use that RoCC slot rather than the final arbiter slot (which belongs to the core).
   */
 object ExternalPrefetchPortRequestorIndex {
   def apply(p: Parameters, hasPTWPort: Boolean): Int = {
     val roccIndex = p(BuildRoCC).size - 1
-    require(roccIndex >= 0, "External prefetch port requires a TAPrefetcher RoCC")
+    require(roccIndex >= 0, "External prefetch port requires a prefetcher RoCC")
     (if (hasPTWPort) 1 else 0) + roccIndex
   }
 }
