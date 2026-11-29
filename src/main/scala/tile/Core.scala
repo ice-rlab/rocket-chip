@@ -36,10 +36,12 @@ trait CoreParams {
   val decodeWidth: Int
   val retireWidth: Int
   val instBits: Int
-  val useCTR: Boolean
-  val nCTREntries: Int
-  val useMAR: Boolean
-  val nMAREntries: Int
+  // CTR and MAR are optional extensions; cores that do not implement them
+  // inherit disabled defaults.
+  val useCTR: Boolean = false
+  val nCTREntries: Int = 0
+  val useMAR: Boolean = false
+  val nMAREntries: Int = 0
   val nLocalInterrupts: Int
   val useNMI: Boolean
   val nPMPs: Int
